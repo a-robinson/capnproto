@@ -3287,7 +3287,13 @@ private:
     }
     kj::Promise<void> disconnect() override {
       KJ_REQUIRE(canceler.isEmpty(), "another message send is already in progress");
-      return canceler.wrap(output.disconnect().then([this]() {
+      return canceler.wrap(kj::evalNow([&]() { return output.disconnect(); }).then([this]() {
+        canceler.release();
+        pipe.endState(*this);
+        fulfiller.fulfill();
+        return pipe.disconnect();
+      }, [this](kj::Exception&& e) {
+        KJ_DBG("caught exception in BlockedPumpTo::disconnect", e);
         canceler.release();
         pipe.endState(*this);
         fulfiller.fulfill();
