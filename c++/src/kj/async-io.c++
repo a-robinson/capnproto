@@ -399,31 +399,36 @@ private:
     }
   }
 
-  template <typename F>
-  static auto teeExceptionVoid(F& fulfiller) {
-    // Returns a functor that can be passed as the second parameter to .then() to propagate the
-    // exception to a given fulfiller. The functor's return type is void.
-    return [&fulfiller](kj::Exception&& e) {
+  static auto teeExceptionVoid(auto& state, Canceler& canceler, auto& fulfiller, AsyncPipe& pipe) {
+    // Returns a functor that can be passed as the second parameter to .then() to clean up the state
+    // of a given AsyncPipe operation on exception. The functor's return type is void.
+    return [&state, &canceler, &fulfiller, &pipe](kj::Exception&& e) {
+      canceler.release();
       fulfiller.reject(kj::cp(e));
+      pipe.endState(state);
       kj::throwRecoverableException(kj::mv(e));
     };
   }
-  template <typename F>
-  static auto teeExceptionSize(F& fulfiller) {
-    // Returns a functor that can be passed as the second parameter to .then() to propagate the
-    // exception to a given fulfiller. The functor's return type is size_t.
-    return [&fulfiller](kj::Exception&& e) -> size_t {
+  static auto teeExceptionSize(auto& state, Canceler& canceler, auto& fulfiller, AsyncPipe& pipe) {
+    // Returns a functor that can be passed as the second parameter to .then() to clean up the state
+    // of a given AsyncPipe operation on exception. The functor's return type is size_t.
+    return [&state, &canceler, &fulfiller, &pipe](kj::Exception&& e) -> size_t {
+      canceler.release();
       fulfiller.reject(kj::cp(e));
+      pipe.endState(state);
       kj::throwRecoverableException(kj::mv(e));
       return 0;
     };
   }
-  template <typename T, typename F>
-  static auto teeExceptionPromise(F& fulfiller) {
-    // Returns a functor that can be passed as the second parameter to .then() to propagate the
-    // exception to a given fulfiller. The functor's return type is Promise<T>.
-    return [&fulfiller](kj::Exception&& e) -> kj::Promise<T> {
+  template <typename T>
+  static auto teeExceptionPromise(auto& state, Canceler& canceler, auto& fulfiller, AsyncPipe& pipe) {
+    // Returns a functor that can be passed as the second parameter to .then() to clean up the state
+    // of a given AsyncPipe operation on exception. The functor's return type is Promise<T>.
+    return [&state, &canceler, &fulfiller, &pipe](kj::Exception&& e) -> kj::Promise<T> {
+      canceler.release();
       fulfiller.reject(kj::cp(e));
+      pipe.endState(state);
+      kj::throwRecoverableException(kj::mv(e));
       return kj::mv(e);
     };
   }
@@ -567,7 +572,7 @@ private:
           writeBuffer = writeBuffer.slice(amount, writeBuffer.size());
           // We pumped the full amount, so we're done pumping.
           return amount;
-        }, teeExceptionSize(fulfiller)));
+        }, teeExceptionSize(*this, canceler, fulfiller, pipe)));
       }
 
       // First piece doesn't cover the whole pump. Figure out how many more pieces to add.
@@ -601,7 +606,7 @@ private:
             return pipe.pumpTo(output, amount - actual)
                 .then([actual](uint64_t actual2) { return actual + actual2; });
           }
-        }, teeExceptionPromise<uint64_t>(fulfiller)));
+        }, teeExceptionPromise<uint64_t>(*this, canceler, fulfiller, pipe)));
       } else {
         // Pump ends mid-piece. Write the last, partial piece.
         auto n = amount - actual;
@@ -621,7 +626,7 @@ private:
           morePieces = newMorePieces;
           canceler.release();
           return amount;
-        }, teeExceptionSize(fulfiller)));
+        }, teeExceptionSize(*this, canceler, fulfiller, pipe)));
       }
     }
 
@@ -756,7 +761,7 @@ private:
                               minBytes - actual, maxBytes - actual)
               .then([actual](size_t actual2) { return actual + actual2; });
         }
-      }, teeExceptionPromise<size_t>(fulfiller)));
+      }, teeExceptionPromise<size_t>(*this, canceler, fulfiller, pipe)));
     }
 
     Promise<ReadResult> tryReadWithFds(void* readBuffer, size_t minBytes, size_t maxBytes,
@@ -796,7 +801,7 @@ private:
         // Completed entire pumpTo amount.
         KJ_ASSERT(actual == amount2);
         return amount2;
-      }, teeExceptionSize(fulfiller)));
+      }, teeExceptionSize(*this, canceler, fulfiller, pipe)));
     }
 
     void abortRead() override {
@@ -1086,7 +1091,7 @@ private:
           // place waiting for more data.
           return actual;
         }
-      }, teeExceptionPromise<uint64_t>(fulfiller)));
+      }, teeExceptionPromise<uint64_t>(*this, canceler, fulfiller, pipe)));
     }
 
     void shutdownWrite() override {
@@ -1217,7 +1222,7 @@ private:
           KJ_ASSERT(pumpedSoFar == amount);
           return pipe.write(reinterpret_cast<const byte*>(writeBuffer) + actual, size - actual);
         }
-      }, teeExceptionPromise<void>(fulfiller)));
+      }, teeExceptionPromise<void>(*this, canceler, fulfiller, pipe)));
     }
 
     Promise<void> write(ArrayPtr<const ArrayPtr<const byte>> pieces) override {
@@ -1244,7 +1249,7 @@ private:
               fulfiller.fulfill(kj::cp(amount));
               pipe.endState(*this);
               return pipe.write(partial2.begin(), partial2.size());
-            }, teeExceptionPromise<void>(fulfiller)));
+            }, teeExceptionPromise<void>(*this, canceler, fulfiller, pipe)));
             ++i;
           } else {
             // The pump ends exactly at the end of a piece, how nice.
@@ -1252,7 +1257,7 @@ private:
               canceler.release();
               fulfiller.fulfill(kj::cp(amount));
               pipe.endState(*this);
-            }, teeExceptionVoid(fulfiller)));
+            }, teeExceptionVoid(*this, canceler, fulfiller, pipe)));
           }
 
           auto remainder = pieces.slice(i, pieces.size());
@@ -1281,7 +1286,7 @@ private:
           fulfiller.fulfill(kj::cp(amount));
           pipe.endState(*this);
         }
-      }, teeExceptionVoid(fulfiller)));
+      }, teeExceptionVoid(*this, canceler, fulfiller, pipe)));
     }
 
     Promise<void> writeWithFds(ArrayPtr<const byte> data,
@@ -1346,7 +1351,7 @@ private:
             KJ_ASSERT(pumpedSoFar == amount);
             return input.pumpTo(pipe, amount2 - actual);
           }
-        }, teeExceptionPromise<uint64_t>(fulfiller)));
+        }, teeExceptionPromise<uint64_t>(*this, canceler, fulfiller, pipe)));
       });
     }
 
